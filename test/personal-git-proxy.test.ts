@@ -587,6 +587,28 @@ test("a personal steer across a sender boundary has to identify its own target",
   assert.equal(writes.length, 1);
 });
 
+test("a repeated order across senders must identify its own target", async () => {
+  let veto = false;
+  const { turn, writes } = await consentFixture(async (prompt) =>
+    veto && prompt.startsWith("<reply>") ? { requests: [] } : chooseSeven,
+  );
+  for (const order of ["Land it", "Land o/r#7", "veto"]) {
+    veto = order === "veto";
+    const text = veto ? "Land o/r#7" : order;
+    const thread = randomUUID();
+    const report = await turn(thread, "Check 7");
+    await report.status(7);
+    await report.post("Ready: https://github.com/o/r/pull/7");
+    const live = await turn(thread, text);
+    await live.steer("Internal update", "session", "U2");
+    await live.steer(text);
+    const result = await live.merge();
+    await live.finish();
+    assert.equal(result.status, order === "Land o/r#7" ? 200 : 403, order);
+  }
+  assert.equal(writes.length, 1);
+});
+
 test("non-personal steers can restrict but never authorize a merge", async (t) => {
   for (const mode of [
     "session-author",

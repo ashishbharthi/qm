@@ -343,6 +343,8 @@ export async function followUps(
   replies.unshift({ id: original.turnId, text: original.text, at: replied.createdAt, confirmed: true, queue: null });
   const evidence = replies.map(({ at: _at, queue: _queue, ...message }) => message);
   const interrupted: InterruptionCheck = async (seq, replySeq, at) => {
+    if (nonPersonal.some((item) => item.seq > replySeq && item.seq < through && !samePerson(item.author, actor.id)))
+      return true;
     const project = backwardMessages(through);
     for (let beforeSeq = through; beforeSeq > seq + 1;) {
       const page = await readHistory(window, () =>
