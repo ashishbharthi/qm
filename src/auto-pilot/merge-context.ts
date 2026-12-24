@@ -6,9 +6,11 @@ import type { Tenant } from "../tenants/context.ts";
 import { swallow } from "../util/errors.ts";
 import { delegationBatch, liveBrokerRun, originalChatReply } from "./broker-chat-run.ts";
 import { chatBefore } from "./merge-chat.ts";
-import { pullRef, sameRange, type ReviewedTarget } from "./merge-gate.ts";
+import type { currentInstruction } from "./merge-instruction.ts";
+import { pullRef, reviewedHead, sameRange, type ReviewedTarget } from "./merge-gate.ts";
 import { mergeIntent } from "./merge-intent.ts";
 import type { MergeQuestionStore } from "./merge-questions.ts";
+import type { ReviewRecord } from "./review.ts";
 import type { MergeReviewers } from "./service.ts";
 
 type Exchange = Extract<Awaited<ReturnType<typeof chatBefore>>, { posts: unknown }>;
@@ -47,27 +49,42 @@ export async function recordMergeContext(
 
 export async function readExchange(
   tenant: Tenant,
-  deps: ExchangeStores & { sessions: Parameters<typeof chatBefore>[0] },
-  questions: MergeQuestionStore,
+  deps: ExchangeStores & {
+    sessions: Parameters<typeof chatBefore>[0];
+    questions: MergeQuestionStore;
+    reviews: Parameters<typeof reviewedHead>[1];
+  },
   ask: MergeReviewers,
   replied: Run,
-  message: Parameters<typeof chatBefore>[1],
+  message: ReturnType<typeof currentInstruction>,
+  target: ReviewedTarget,
   deadline: number,
   signal?: AbortSignal,
 ) {
+  const { questions } = deps;
   const budget = await ask.historyBudget();
   if (!budget) return { ok: false, why: "no verification history budget is available for the policy model" } as const;
-  const chat = await chatBefore(deps.sessions, message, { budget, deadline, signal, tenant });
+  const policy = (system: string, prompt: string) => ask.policy(system, prompt, signal);
+  const chat = await chatBefore(deps.sessions, message, {
+    budget,
+    deadline,
+    signal,
+    tenant,
+  });
   if (chat.why !== undefined) return { ok: false, why: chat.why } as const;
-  if (chat.posts.some((post) => !(post.deliveredAt <= replied.createdAt)))
-    return { ok: false, why: "a message was delivered after the reply was submitted" } as const;
-  const evidence = await visibleEvidence(tenant, deps, questions, chat, replied);
+  const evidence = await visibleEvidence(tenant, deps, chat, replied, message, target);
   if (typeof evidence === "string") return { ok: false, why: evidence } as const;
+  const binding = evidence.target(pullRef(target).toLowerCase());
+  if (typeof binding === "string") return { ok: false, why: binding } as const;
   return {
     ok: true,
-    chat,
+    interrupted: chat.interrupted,
+    overflow: chat.overflow,
+    continuous: (replies: number) => chat.continuous && !chat.overflow && (replies === 1 || !chat.interrupted),
+    binding,
+    linkReview: evidence.linkReview,
     evidence,
-    intent: mergeIntent(tenant, questions, (system, prompt) => ask.policy(system, prompt, signal), replied, evidence),
+    intent: mergeIntent(tenant, questions, policy, replied, evidence, message),
   } as const;
 }
 
@@ -81,11 +98,13 @@ interface Binding {
 
 async function visibleEvidence(
   tenant: Tenant,
-  deps: ExchangeStores,
-  questions: MergeQuestionStore,
+  deps: ExchangeStores & { questions: MergeQuestionStore; reviews: Parameters<typeof reviewedHead>[1] },
   chat: Exchange,
   replied: Run,
+  { at: issuedAt, text, direct, prior }: ReturnType<typeof currentInstruction>,
+  target: ReviewedTarget,
 ) {
+  const { questions, reviews } = deps;
   const party = { actorId: replied.request.actor.id, threadRef: replied.sessionId };
   const visible = new Set(chat.posts.flatMap((m) => (m.turnId ? [m.turnId] : [])));
   const { chain, evidence } = await delegationBatch(tenant, deps, [...visible]);
@@ -98,8 +117,8 @@ async function visibleEvidence(
   const at = new Map<string, number>();
   const openings = new Map<string, number>();
   const subjects = new Map<string, string>();
-  for (const { sourceSeq, turnId, createdAt, opening } of chat.posts) {
-    if (!turnId) continue;
+  for (const { sourceSeq, turnId, createdAt, deliveredAt, opening } of chat.posts) {
+    if (!turnId || !(deliveredAt <= issuedAt)) continue;
     const origin = origins.get(turnId);
     const links = chat.links.get(sourceSeq)!;
     const start = openings.get(questionKey(origin ?? turnId)) ?? opening;
@@ -143,6 +162,35 @@ async function visibleEvidence(
     bindings.set(ref, current);
   }
   const proposals = rows.filter((row) => !subjects.has(row.key) && openings.get(row.key) === proposalAt);
+  const linked = pullRef(target).toLowerCase();
+  const existing = bindings.get(linked);
+  let linkReview: ReviewRecord | undefined;
+  if (
+    direct &&
+    chat.literal.has(linked) &&
+    !existing?.conflict &&
+    !existing?.status &&
+    existing?.opening !== proposalAt
+  ) {
+    const key = contextKey(replied.id, linked);
+    const status = await questions.matches(tenant, { key, ...party, ...target }, Date.now());
+    if (typeof status === "string") return status;
+    if (!status || !sameRange(status, target))
+      return "verify the linked PR and reviewed head with a read-only mergeQuestionFor check on this turn";
+    const review = await reviewedHead(status, reviews);
+    if (typeof review === "string") return review;
+    const { record, subject } = review;
+    if (
+      record.id !== status.sha ||
+      record.by !== party.actorId ||
+      subject.from !== status.from ||
+      !Number.isSafeInteger(record.at) ||
+      record.at > issuedAt
+    )
+      return "the linked revision has no earlier accepted review by this person";
+    bindings.set(linked, { opening: chat.replyOpening, range: status, status, conflict: false });
+    linkReview = record;
+  }
   const ranges = new Map<string, { base: string; head: string }>();
   for (const [ref, b] of bindings) if (!b.conflict) ranges.set(ref, { base: b.range.from, head: b.range.sha });
   const reportsFor = (refs: ReadonlySet<string>) => {
@@ -159,37 +207,57 @@ async function visibleEvidence(
     }
     return selected;
   };
-  const reports = new Map<number, string[]>();
-  const members = new Map<number, Set<string>>();
-  const include = (opening: number, ref: string, receipt = false) => {
-    const refs = reports.get(opening) ?? [];
-    const seen = members.get(opening) ?? new Set<string>();
-    if (!receipt || !seen.has(ref)) refs.push(ref);
-    reports.set(opening, refs);
-    members.set(opening, seen.add(ref));
+  const required = (ref: string) => [...(disclosures.get(ref) ?? [])].join("\n");
+  const reports = new Map<number, Set<string>>();
+  const include = (opening: number, ref: string) => {
+    const refs = reports.get(opening) ?? new Set<string>();
+    reports.set(opening, refs.add(ref));
   };
   for (const { sourceSeq, opening } of chat.posts) for (const ref of chat.links.get(sourceSeq)!) include(opening, ref);
   const verified = new Map<number, number | undefined>();
   for (const row of rows) {
     const start = openings.get(row.key)!;
-    include(start, pullRef(row).toLowerCase(), true);
+    include(start, pullRef(row).toLowerCase());
     const unique = !verified.has(start) || verified.get(start) === row.number;
     verified.set(start, unique && !row.ambiguous ? row.number : undefined);
   }
-  const ordered = new Map([...reports].sort(([a], [b]) => a - b));
-  const choices = indexChoices(replied.request.text, ordered, latest);
+  for (const ref of chat.literal) if (ranges.has(ref)) include(chat.replyOpening, ref);
+  const requireExplicit = chat.overflow || (!!prior?.length && chat.interrupted);
+  const choices = indexChoices(text, reports, latest, requireExplicit);
+  if (chat.overflow && (!choices.explicit || !ranges.has(choices.explicit)))
+    return "the exchange exceeds the history budget without a unique verified target";
   const referenced = reportsFor(choices.named);
-  const comparison = new Set(ordered.keys());
+  const comparison = new Set(reports.keys());
+  const pending = proposals.length === 1 && !proposals[0]?.ambiguous ? proposals[0] : undefined;
+  const span = pending && !choices.explicit && proposalAt < latest;
+  if (span && !referenced.has(proposalAt)) choices.offered.delete(pullRef(pending).toLowerCase());
+  const dialogueStart = (expanded: boolean) => {
+    if (chat.overflow && !expanded) return chat.replyOpening;
+    return span && (expanded || referenced.has(proposalAt)) ? proposalAt : latest;
+  };
   return {
+    linkReview,
     proposals,
     ranges,
     context: (refs: ReadonlySet<string>, expanded = false) =>
-      chat.focus(latest, reportsFor(refs), expanded ? comparison : referenced, { verified }),
-    dialogue: (expanded = false) =>
-      chat.focus(latest, undefined, expanded ? comparison : referenced, { comparison: expanded }),
-    complete: ![...comparison].some((opening) => opening < latest && !referenced.has(opening)),
+      chat.focus(dialogueStart(expanded), reportsFor(refs), expanded ? comparison : referenced, { verified }),
+    dialogue: (expanded = false, beforeSeq?: number) =>
+      chat.focus(dialogueStart(expanded), undefined, expanded ? comparison : referenced, {
+        comparison: expanded,
+        beforeSeq,
+      }),
+    complete: ![...comparison].some((opening) => opening < dialogueStart(false) && !referenced.has(opening)),
     choices,
-    fingerprint: hashId([chat.fingerprint, JSON.stringify(rows)], 64),
+    fingerprint: hashId(
+      [
+        chat.fingerprint,
+        JSON.stringify(rows),
+        String(dialogueStart(false)),
+        String(dialogueStart(true)),
+        String(requireExplicit),
+      ],
+      64,
+    ),
     questionRunId: chat.questionRunId,
     target(ref: string) {
       const b = bindings.get(ref);
@@ -197,8 +265,8 @@ async function visibleEvidence(
       if (b.conflict) return "conflicting registrations for this PR";
       const proposal = b.opening === proposalAt ? b.proposal : undefined;
       if (!proposal && !b.status) return;
-      const unique = !!proposal && proposals.every((p) => pullRef(p).toLowerCase() === ref && !p.ambiguous);
-      return { proposal, status: b.status, unique, required: [...(disclosures.get(ref) ?? [])].join("\n") };
+      const unique = !!proposal && pending === proposal;
+      return { proposal, status: b.status, unique, required: required(ref) };
     },
   };
 }
@@ -210,10 +278,12 @@ export async function requestEvidence(
   resumeAt: number | undefined,
   replied: Run,
   target: ReviewedTarget,
+  steeringSeq?: number,
 ) {
   if (!recorded) return "no verified status for this person, conversation and PR";
   const { at: _at, ...binding } = recorded;
-  const request = { ...binding, key: `chat-pr-request:${replied.id}:${pullRef(target).toLowerCase()}` };
+  const source = steeringSeq === undefined ? replied.id : `${replied.id}:${steeringSeq}`;
+  const request = { ...binding, key: `chat-pr-request:${source}:${pullRef(target).toLowerCase()}` };
   if (resumeAt !== undefined) {
     const receipt = await questions.matches(tenant, request, resumeAt);
     if (!receipt || typeof receipt === "string")

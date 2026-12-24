@@ -16,7 +16,8 @@ const choiceWords = (text: string) =>
 type Span = { start: number; end: number };
 const contains = (outer: Span, inner: Span) => outer.start <= inner.start && inner.end <= outer.end;
 
-function numericChoice(text: string) {
+export function numericChoice(reply: string) {
+  const text = reply.toLowerCase();
   const tokens = choiceWords(text);
   const mentions = [];
   const durations: Span[] = [];
@@ -74,10 +75,27 @@ function numericChoice(text: string) {
           [...token].findIndex((c) => !decimal(c)),
         )
       : token;
-    mentions.push({ token: key, bare: bare && (!prefixed || compound), reference: reference && !compound, start, end });
+    const alias = !compound && ["", "#", "pr", "pr#"].includes(key.slice(0, -digits.length)) ? `#${digits}` : undefined;
+    mentions.push({
+      token: key,
+      alias,
+      compound,
+      bare: bare && (!prefixed || compound),
+      reference: reference && !compound,
+      start,
+      end,
+    });
     start = undefined;
   }
-  return { mentions, durations, pins };
+  const [first] = mentions;
+  const single =
+    first &&
+    !first.compound &&
+    (!first.bare || first.reference) &&
+    mentions.length === 1 &&
+    tokens.some((t) => t.index < first.start && mergeVerb(t.segment)) &&
+    commandPrefix(text.slice(0, first.start), false, false);
+  return { text, mentions, durations, pins, single };
 }
 
 function commandPrefix(prefix: string, group: boolean, exclusion: boolean) {
@@ -155,7 +173,12 @@ export function annotations(parsed: Record<string, unknown>, selected: ReadonlyS
 
 export type Restrictions = Record<string, { timing: string | null; pin: string | null }>;
 
-export function indexChoices(reply: string, reports: ReadonlyMap<number, Iterable<string>>, latest: number) {
+export function indexChoices(
+  reply: string,
+  reports: ReadonlyMap<number, Iterable<string>>,
+  latest: number,
+  requireExplicit = false,
+) {
   const offered = new Set<string>();
   const named = new Set<string>();
   const alternatives = new Set<string>();
@@ -166,27 +189,20 @@ export function indexChoices(reply: string, reports: ReadonlyMap<number, Iterabl
       if (opening >= latest) offered.add(ref);
       if (alternatives.has(ref)) continue;
       alternatives.add(ref);
-      for (const key of [
-        ref,
-        number,
-        `#${number}`,
-        `pr${number}`,
-        `pr#${number}`,
-        `https://github.com/${repo}/pull/${number}`,
-      ]) {
+      for (const key of [ref, `#${number}`, `https://github.com/${repo}/pull/${number}`]) {
         const matches = aliases.get(key) ?? new Set<string>();
         matches.add(ref);
         aliases.set(key, matches);
       }
     }
   }
-  const text = reply.toLowerCase();
-  const { mentions, durations, pins } = numericChoice(text);
+  const { text, mentions, durations, pins, single } = numericChoice(reply);
   let compare = false;
-  const candidates = mentions.map(({ token, bare, reference, start, end }) => {
-    const matches = aliases.get(token) ?? new Set(isPullKey(`github.com/${token}`) ? [token] : []);
+  const candidates = mentions.map(({ token, alias, compound, bare, reference, start, end }) => {
+    const key = compound ? `#${token}` : alias ?? token;
+    const matches = aliases.get(key) ?? new Set(isPullKey(`github.com/${token}`) ? [token] : []);
     for (const ref of matches) {
-      if (bare) compare ||= !offered.has(ref) || matches.size > 1;
+      if (compound || (alias && !(single && matches.size === 1))) compare ||= !offered.has(ref) || matches.size > 1;
       else {
         named.add(ref);
         offered.add(ref);
@@ -194,9 +210,12 @@ export function indexChoices(reply: string, reports: ReadonlyMap<number, Iterabl
     }
     return { bare, reference, start, end, matches };
   });
+  const explicit = single && named.size === 1 ? named.values().next().value : undefined;
   return {
     offered,
     named,
+    explicit,
+    identifier: explicit && (mentions[0]?.alias ?? explicit),
     durations: durations.map(({ start, end }) => text.slice(start, end)),
     compare,
     resolve(
@@ -272,6 +291,8 @@ export function indexChoices(reply: string, reports: ReadonlyMap<number, Iterabl
       if (Object.keys(roles).some((ref) => !expected.has(ref) && !requested.has(ref))) return "unknown-role";
       if (expected.size > 1 && [...expected].some((ref) => !roles[ref])) return "missing-role";
       const positive = new Set([...expected].filter((ref) => roles[ref] !== "excluded"));
+      if (explicit && (group || requested.size !== 1 || !requested.has(explicit))) return "target-set";
+      if (requireExplicit && !isDeepStrictEqual(positive, requested)) return "target-set";
       const exclusion = expected.size > 0 && !positive.size;
       const pinned = Object.keys(roles).filter((ref) => roles[ref] === "pinned");
       if (!isDeepStrictEqual(pins, new Set(Object.values(revisions).map((pin) => pin.toLowerCase())))) return "pin-set";

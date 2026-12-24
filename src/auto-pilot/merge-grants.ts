@@ -104,5 +104,5 @@ export function permission(
   if (until === "timing") return hold("the time window does not match the current reply");
   if (until !== null && (typeof until !== "number" || !Number.isSafeInteger(until) || until <= Date.now()))
     return hold("the merge permission has expired or its deadline is invalid");
-  return { until } as const;
+  return { until, answer: result.source === "answer" } as const;
 }
