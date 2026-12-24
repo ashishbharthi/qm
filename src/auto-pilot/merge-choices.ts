@@ -199,7 +199,7 @@ export function indexChoices(
   const { text, mentions, durations, pins, single } = numericChoice(reply);
   let compare = false;
   const candidates = mentions.map(({ token, alias, compound, bare, reference, start, end }) => {
-    const key = compound ? `#${token}` : alias ?? token;
+    const key = compound ? `#${token}` : (alias ?? token);
     const matches = aliases.get(key) ?? new Set(isPullKey(`github.com/${token}`) ? [token] : []);
     for (const ref of matches) {
       if (compound || (alias && !(single && matches.size === 1))) compare ||= !offered.has(ref) || matches.size > 1;
