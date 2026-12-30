@@ -3,6 +3,10 @@ FROM public.ecr.aws/lambda/microvms:al2023-minimal@sha256:05cb9b38d841e7ff1b693d
 RUN dnf install -y \
       curl-minimal findutils tar git wget jq unzip \
       python3 python3-pip nodejs24 nodejs24-npm \
+      nss nspr atk at-spi2-atk cups-libs libdrm libXcomposite libXdamage \
+      libXfixes libXrandr mesa-libgbm libxkbcommon pango cairo alsa-lib \
+      libXScrnSaver libXtst libX11 libxcb dbus-libs fontconfig freetype \
+      libXrender libXext libXi liberation-fonts google-noto-emoji-color-fonts \
   && dnf clean all \
   && rpm -q openssl-snapsafe-libs \
   && curl --version \
@@ -41,6 +45,16 @@ RUN python3 -m venv /opt/agent-venv \
   && /opt/agent-venv/bin/pip install --no-cache-dir --upgrade pip
 ENV PATH="/opt/agent-venv/bin:${PATH}"
 ENV VIRTUAL_ENV=/opt/agent-venv
+
+ARG PLAYWRIGHT_VERSION=1.65.2
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+ENV CHROME_BIN=/usr/local/bin/chromium
+RUN npm install -g "playwright@${PLAYWRIGHT_VERSION}" \
+  && playwright install chromium \
+  && npm cache clean --force \
+  && ln -s /opt/ms-playwright/chromium-*/chrome-linux*/chrome /usr/local/bin/chromium \
+  && ln -s /opt/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell /usr/local/bin/chromium-headless-shell \
+  && chromium --version
 
 COPY agent.mjs /opt/microvm-agent/agent.mjs
 

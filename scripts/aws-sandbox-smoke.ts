@@ -45,6 +45,9 @@ async function main(): Promise<void> {
     assert.equal(echo.code, 0);
     assert.equal(echo.stdout.trim(), "hello-from-aws-microvm");
     const uname = await sandbox.run(h1, "uname -m; node --version; whoami");
+    const browser = await sandbox.run(h1, "chromium --version");
+    assert.equal(browser.code, 0);
+    assert.match(browser.stdout, /Chrome|Chromium/);
     log("guest:", uname.stdout.trim().replace(/\n/g, " | "));
 
     const marker = `persist-${Date.now()}`;
